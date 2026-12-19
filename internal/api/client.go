@@ -137,7 +137,55 @@ type Client struct {
 	endpoint            string             // API endpoint for token-based requests
 	personalAccessToken string             // Personal access token
 	useToken            bool               // Whether to use token-based authentication
+	isRegion            bool               // Whether to use Yunxiao region-edition paths (no /organizations/{id})
 	baseURLOverride     string             // Test hook: overrides https://<endpoint> when set
+}
+
+// normalizeEndpoint trims whitespace, scheme prefix, and trailing slash from an endpoint.
+func normalizeEndpoint(endpoint string) string {
+	ep := strings.TrimSpace(endpoint)
+	ep = strings.TrimPrefix(ep, "https://")
+	ep = strings.TrimPrefix(ep, "http://")
+	ep = strings.TrimRight(ep, "/")
+	return ep
+}
+
+// IsRegionEndpoint reports whether the given endpoint refers to a Yunxiao region-edition domain.
+func IsRegionEndpoint(endpoint string) bool {
+	ep := strings.ToLower(normalizeEndpoint(endpoint))
+	if idx := strings.IndexAny(ep, "/:"); idx != -1 {
+		ep = ep[:idx]
+	}
+	if ep == "" || ep == "openapi-rdc.aliyuncs.com" || ep == "devops.aliyun.com" {
+		return false
+	}
+	if strings.HasPrefix(ep, "devops.") && strings.HasSuffix(ep, ".aliyuncs.com") {
+		return false
+	}
+	return true
+}
+
+// SetRegionEdition explicitly sets whether the client uses region-edition API paths.
+func (c *Client) SetRegionEdition(isRegion bool) {
+	c.isRegion = isRegion
+}
+
+// IsRegionEdition reports whether the client uses region-edition API paths.
+func (c *Client) IsRegionEdition() bool {
+	return c.isRegion
+}
+
+// requiresOrganizationID reports whether organizationId is required for API calls.
+func (c *Client) requiresOrganizationID() bool {
+	return !c.useToken || !c.isRegion
+}
+
+// flowPath builds a Flow OpenAPI path for central or region edition.
+func (c *Client) flowPath(organizationId, resourcePath string) string {
+	if c.isRegion {
+		return "/oapi/v1/flow" + resourcePath
+	}
+	return fmt.Sprintf("/oapi/v1/flow/organizations/%s%s", organizationId, resourcePath)
 }
 
 // baseURL returns the base URL for token-based REST requests.
@@ -258,6 +306,7 @@ func NewClient(accessKeyId, accessKeySecret, regionId string) (*Client, error) {
 // This is the recommended authentication method according to Aliyun DevOps documentation.
 // The client automatically supports http_proxy and https_proxy environment variables.
 func NewClientWithToken(endpoint, personalAccessToken string) (*Client, error) {
+	endpoint = normalizeEndpoint(endpoint)
 	if endpoint == "" {
 		endpoint = "openapi-rdc.aliyuncs.com" // Default endpoint from documentation
 	}
@@ -276,6 +325,7 @@ func NewClientWithToken(endpoint, personalAccessToken string) (*Client, error) {
 		endpoint:            endpoint,
 		personalAccessToken: personalAccessToken,
 		useToken:            true,
+		isRegion:            IsRegionEndpoint(endpoint),
 	}, nil
 }
 
@@ -287,7 +337,7 @@ func (c *Client) ListPipelines(organizationId string) ([]Pipeline, error) {
 // ListPipelinesWithStatus lists pipelines with optional status filtering
 // statusList can be nil for all pipelines, or contain statuses like "RUNNING", "WAITING", etc.
 func (c *Client) ListPipelinesWithStatus(organizationId string, statusList []string) ([]Pipeline, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required for ListPipelines")
 	}
 
@@ -399,11 +449,11 @@ func (c *Client) listPipelineGroupsWithToken(organizationId string) ([]PipelineG
 	perPage := 30 // Maximum per page according to API docs
 
 	for {
-		// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelineGroups
-		path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelineGroups?page=%d&perPage=%d", organizationId, page, perPage)
+		// API endpoint: central uses /oapi/v1/flow/organizations/{organizationId}/pipelineGroups, region uses /oapi/v1/flow/pipelineGroups
+		path := c.flowPath(organizationId, fmt.Sprintf("/pipelineGroups?page=%d&perPage=%d", page, perPage))
 
 		// Make the request
-		url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+		url := fmt.Sprintf("%s%s", c.baseURL(), path)
 		req, err := http.NewRequest("GET", url, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request: %w", err)
@@ -502,7 +552,7 @@ func (c *Client) ListPipelineGroupPipelines(organizationId string, groupId int, 
 		return nil, fmt.Errorf("ListPipelineGroupPipelines only supports token-based authentication")
 	}
 
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required")
 	}
 
@@ -511,8 +561,8 @@ func (c *Client) ListPipelineGroupPipelines(organizationId string, groupId int, 
 	perPage := 30 // Maximum per page according to API docs
 
 	for {
-		// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelineGroups/pipelines
-		path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelineGroups/pipelines?groupId=%d&page=%d&perPage=%d", organizationId, groupId, page, perPage)
+		// API endpoint: central uses /oapi/v1/flow/organizations/{organizationId}/pipelineGroups/pipelines, region uses /oapi/v1/flow/pipelineGroups/pipelines
+		path := c.flowPath(organizationId, fmt.Sprintf("/pipelineGroups/pipelines?groupId=%d&page=%d&perPage=%d", groupId, page, perPage))
 
 		// Add optional parameters
 		if options != nil {
@@ -537,7 +587,7 @@ func (c *Client) ListPipelineGroupPipelines(organizationId string, groupId int, 
 		}
 
 		// Make the request
-		url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+		url := fmt.Sprintf("%s%s", c.baseURL(), path)
 		req, err := http.NewRequest("GET", url, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request: %w", err)
@@ -644,7 +694,7 @@ func (c *Client) ListPipelineGroupPipelines(organizationId string, groupId int, 
 // Based on official API: https://help.aliyun.com/zh/yunxiao/developer-reference/createpipelinerun
 func (c *Client) runPipelineWithToken(organizationId, pipelineIdStr string, params map[string]string) (*PipelineRun, error) {
 	// Correct API endpoint according to official documentation
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs", organizationId, pipelineIdStr)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs", pipelineIdStr))
 
 	// Prepare request body according to official API documentation
 	// The params should be a JSON string containing pipeline parameters
@@ -673,7 +723,7 @@ func (c *Client) runPipelineWithToken(organizationId, pipelineIdStr string, para
 	}
 
 	// Make the request directly to handle string response
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 
 	var reqBody io.Reader
 	if requestBody != nil {
@@ -842,7 +892,7 @@ func (c *Client) GetPipelineDefinition(organizationId string, pipelineId string)
 		return nil, fmt.Errorf("viewing/editing pipeline definitions requires a personal access token (configure token in ~/.flo/config.yml)")
 	}
 
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s", organizationId, pipelineId)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s", pipelineId))
 	result, err := c.makeTokenRequest("GET", path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get pipeline definition: %w", err)
@@ -872,7 +922,7 @@ func (c *Client) UpdatePipelineYAML(organizationId string, pipelineId string, na
 		return fmt.Errorf("viewing/editing pipeline definitions requires a personal access token (configure token in ~/.flo/config.yml)")
 	}
 
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s", organizationId, pipelineId)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s", pipelineId))
 	body := map[string]string{"content": content, "name": name}
 	if _, err := c.makeTokenRequestRaw("PUT", path, body); err != nil {
 		return fmt.Errorf("failed to update pipeline: %w", err)
@@ -882,7 +932,7 @@ func (c *Client) UpdatePipelineYAML(organizationId string, pipelineId string, na
 
 // RunPipeline triggers a pipeline run using the ExecutePipeline SDK method.
 func (c *Client) RunPipeline(organizationId string, pipelineIdStr string, params map[string]string) (*PipelineRun, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required")
 	}
 	if pipelineIdStr == "" {
@@ -940,7 +990,7 @@ func (c *Client) RunPipeline(organizationId string, pipelineIdStr string, params
 
 // StopPipelineRun stops a pipeline run.
 func (c *Client) StopPipelineRun(organizationId string, pipelineId string, runId string) error {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return fmt.Errorf("organizationId is required")
 	}
 	if pipelineId == "" {
@@ -962,9 +1012,9 @@ func (c *Client) StopPipelineRun(organizationId string, pipelineId string, runId
 // stopPipelineRunWithToken stops a pipeline run using personal access token authentication
 // Based on official API: https://help.aliyun.com/zh/yunxiao/developer-reference/updatepipelinerun
 func (c *Client) stopPipelineRunWithToken(organizationId, pipelineId, runId string) error {
-	// API endpoint: PUT https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs/{pipelineRunId}
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs/%s", organizationId, pipelineId, runId)
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	// API endpoint: PUT central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs/{pipelineRunId}, region /oapi/v1/flow/pipelines/{pipelineId}/runs/{pipelineRunId}
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs/%s", pipelineId, runId))
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 
 	req, err := http.NewRequest("PUT", url, nil)
 	if err != nil {
@@ -1028,7 +1078,7 @@ type PipelineRunInfo struct {
 // GetLatestPipelineRun retrieves the latest pipeline run information
 // Based on official API: https://help.aliyun.com/zh/yunxiao/developer-reference/getlatestpipelinerun
 func (c *Client) GetLatestPipelineRun(organizationId, pipelineId string) (*PipelineRun, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required")
 	}
 	if pipelineId == "" {
@@ -1040,7 +1090,7 @@ func (c *Client) GetLatestPipelineRun(organizationId, pipelineId string) (*Pipel
 		return nil, fmt.Errorf("GetLatestPipelineRun only supports personal access token authentication")
 	}
 
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs/latestPipelineRun", organizationId, pipelineId)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs/latestPipelineRun", pipelineId))
 
 	response, err := c.makeTokenRequest("GET", path, nil)
 	if err != nil {
@@ -1109,7 +1159,7 @@ func (c *Client) GetLatestPipelineRun(organizationId, pipelineId string) (*Pipel
 
 // GetLatestPipelineRunInfo retrieves the latest pipeline run information with repository details
 func (c *Client) GetLatestPipelineRunInfo(organizationId, pipelineId string) (*PipelineRunInfo, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required")
 	}
 	if pipelineId == "" {
@@ -1121,7 +1171,7 @@ func (c *Client) GetLatestPipelineRunInfo(organizationId, pipelineId string) (*P
 		return nil, fmt.Errorf("GetLatestPipelineRunInfo only supports personal access token authentication")
 	}
 
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs/latestPipelineRun", organizationId, pipelineId)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs/latestPipelineRun", pipelineId))
 
 	response, err := c.makeTokenRequest("GET", path, nil)
 	if err != nil {
@@ -1265,7 +1315,7 @@ func (c *Client) GetLatestPipelineRunInfo(organizationId, pipelineId string) (*P
 
 // GetPipelineRun retrieves details of a specific pipeline run using GetPipelineInstanceInfo SDK method.
 func (c *Client) GetPipelineRun(organizationId string, pipelineIdStr string, runIdStr string) (*PipelineRun, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required")
 	}
 	if pipelineIdStr == "" {
@@ -1370,13 +1420,13 @@ func (c *Client) GetPipelineRunDetails(organizationId, pipelineId, pipelineRunId
 		return nil, fmt.Errorf("GetPipelineRunDetails only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineId == "" || pipelineRunId == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineId == "" || pipelineRunId == "" {
 		return nil, fmt.Errorf("organizationId, pipelineId, and pipelineRunId are required")
 	}
 
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs/{pipelineRunId}
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs/%s", organizationId, pipelineId, pipelineRunId)
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs/{pipelineRunId}, region /oapi/v1/flow/pipelines/{pipelineId}/runs/{pipelineRunId}
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs/%s", pipelineId, pipelineRunId))
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -1527,13 +1577,13 @@ func (c *Client) GetPipelineJobRunLog(organizationId, pipelineId, pipelineRunId,
 		return "", fmt.Errorf("GetPipelineJobRunLog only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineId == "" || pipelineRunId == "" || jobId == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineId == "" || pipelineRunId == "" || jobId == "" {
 		return "", fmt.Errorf("organizationId, pipelineId, pipelineRunId, and jobId are required")
 	}
 
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs/{pipelineRunId}/job/{jobId}/log
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs/%s/job/%s/log", organizationId, pipelineId, pipelineRunId, jobId)
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs/{pipelineRunId}/job/{jobId}/log, region /oapi/v1/flow/pipelines/{pipelineId}/runs/{pipelineRunId}/job/{jobId}/log
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs/%s/job/%s/log", pipelineId, pipelineRunId, jobId))
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -1617,14 +1667,13 @@ func (c *Client) GetPipelineJobSteps(organizationId, pipelineId, pipelineRunId, 
 		return nil, fmt.Errorf("GetPipelineJobSteps only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineId == "" || pipelineRunId == "" || jobId == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineId == "" || pipelineRunId == "" || jobId == "" {
 		return nil, fmt.Errorf("organizationId, pipelineId, pipelineRunId, and jobId are required")
 	}
 
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/pipelineRuns/{pipelineRunId}/jobs/{jobId}/steps
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/pipelineRuns/%s/jobs/%s/steps",
-		organizationId, pipelineId, pipelineRunId, jobId)
-	apiURL := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/pipelineRuns/{pipelineRunId}/jobs/{jobId}/steps, region /oapi/v1/flow/pipelines/{pipelineId}/pipelineRuns/{pipelineRunId}/jobs/{jobId}/steps
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/pipelineRuns/%s/jobs/%s/steps", pipelineId, pipelineRunId, jobId))
+	apiURL := fmt.Sprintf("%s%s", c.baseURL(), path)
 
 	req, err := http.NewRequest("GET", apiURL, nil)
 	if err != nil {
@@ -1677,15 +1726,14 @@ func (c *Client) GetPipelineJobStepLog(organizationId, pipelineId, pipelineRunId
 		return nil, fmt.Errorf("GetPipelineJobStepLog only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineId == "" || pipelineRunId == "" || jobId == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineId == "" || pipelineRunId == "" || jobId == "" {
 		return nil, fmt.Errorf("organizationId, pipelineId, pipelineRunId, and jobId are required")
 	}
 
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/pipelineRuns/{pipelineRunId}/jobs/{jobId}/step/log
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/pipelineRuns/%s/jobs/%s/step/log",
-		organizationId, pipelineId, pipelineRunId, jobId)
-	apiURL := fmt.Sprintf("https://%s%s?stepIndex=%d&offset=%d&limit=%d&buildId=%d",
-		c.endpoint, path, stepIndex, offset, limit, buildId)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/pipelineRuns/{pipelineRunId}/jobs/{jobId}/step/log, region /oapi/v1/flow/pipelines/{pipelineId}/pipelineRuns/{pipelineRunId}/jobs/{jobId}/step/log
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/pipelineRuns/%s/jobs/%s/step/log", pipelineId, pipelineRunId, jobId))
+	apiURL := fmt.Sprintf("%s%s?stepIndex=%d&offset=%d&limit=%d&buildId=%d",
+		c.baseURL(), path, stepIndex, offset, limit, buildId)
 
 	req, err := http.NewRequest("GET", apiURL, nil)
 	if err != nil {
@@ -1734,7 +1782,7 @@ func (c *Client) GetPipelineRunLogs(organizationId string, pipelineIdStr string,
 		return "", fmt.Errorf("GetPipelineRunLogs only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineIdStr == "" || runIdStr == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineIdStr == "" || runIdStr == "" {
 		return "", fmt.Errorf("organizationId, pipelineId, and runId are required for GetPipelineRunLogs")
 	}
 
@@ -2020,7 +2068,7 @@ type PipelineRunsResult struct {
 
 // ListPipelineRunsPaginated retrieves a single page of runs for a specific pipeline.
 func (c *Client) ListPipelineRunsPaginated(organizationId, pipelineId string, page, perPage int) (*PipelineRunsResult, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required for ListPipelineRunsPaginated")
 	}
 	if pipelineId == "" {
@@ -2036,9 +2084,9 @@ func (c *Client) ListPipelineRunsPaginated(organizationId, pipelineId string, pa
 
 // listPipelineRunsPaginatedWithToken retrieves a single page of pipeline runs
 func (c *Client) listPipelineRunsPaginatedWithToken(organizationId, pipelineId string, page, perPage int) (*PipelineRunsResult, error) {
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs?page=%d&perPage=%d", organizationId, pipelineId, page, perPage)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs?page=%d&perPage=%d", pipelineId, page, perPage))
 
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -2157,7 +2205,7 @@ func (c *Client) listPipelineRunsPaginatedWithToken(organizationId, pipelineId s
 // ListPipelineRuns retrieves a list of runs for a specific pipeline.
 // This fetches all pages.
 func (c *Client) ListPipelineRuns(organizationId string, pipelineId string) ([]PipelineRun, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required for ListPipelineRuns")
 	}
 	if pipelineId == "" {
@@ -2177,8 +2225,8 @@ func (c *Client) ListPipelineRuns(organizationId string, pipelineId string) ([]P
 func (c *Client) listPipelineRunsWithToken(organizationId, pipelineId string) ([]PipelineRun, error) {
 	// Use the official ListPipelineRuns API endpoint
 	// Based on: https://help.aliyun.com/zh/yunxiao/developer-reference/listpipelineruns
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs
-	officialPath := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs", organizationId, pipelineId)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/runs, region /oapi/v1/flow/pipelines/{pipelineId}/runs
+	officialPath := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs", pipelineId))
 
 	// Fetch all pages of pipeline runs
 	var allRuns []PipelineRun
@@ -2207,7 +2255,7 @@ func (c *Client) listPipelineRunsWithToken(organizationId, pipelineId string) ([
 // fetchPipelineRunsPage fetches a single page of pipeline runs and returns whether there are more pages
 func (c *Client) fetchPipelineRunsPage(path string) ([]PipelineRun, bool, error) {
 	// Make the request and get raw response
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to create request: %w", err)
@@ -2323,7 +2371,7 @@ func (c *Client) fetchPipelineRunsPage(path string) ([]PipelineRun, bool, error)
 
 // ListPipelineGroups retrieves a list of pipeline groups (projects) for an organization.
 func (c *Client) ListPipelineGroups(organizationId string) ([]PipelineGroup, error) {
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required for ListPipelineGroups")
 	}
 
@@ -2641,10 +2689,10 @@ func (c *Client) listPipelinesWithTokenAndStatus(organizationId string, statusLi
 			queryParams += fmt.Sprintf("&statusList=%s", statusParam)
 		}
 
-		path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines?%s", organizationId, queryParams)
+		path := c.flowPath(organizationId, fmt.Sprintf("/pipelines?%s", queryParams))
 
 		// Make the request and get raw response
-		url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+		url := fmt.Sprintf("%s%s", c.baseURL(), path)
 		req, err := http.NewRequest("GET", url, nil)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create request: %w", err)
@@ -2740,6 +2788,9 @@ func (c *Client) listPipelinesWithTokenAndStatus(organizationId string, statusLi
 			}
 			if creator == "" {
 				creator = getStringField(pipelineMap, "creatorAccountId")
+			}
+			if creator == "" {
+				creator = getStringField(pipelineMap, "createAccountId")
 			}
 			if creatorName == "" {
 				creatorName = creator // Fallback to ID if name not available
@@ -2838,7 +2889,7 @@ func (c *Client) listPipelinesWithTokenAndStatus(organizationId string, statusLi
 func (c *Client) getPipelineRunWithToken(organizationId, pipelineIdStr, runIdStr string) (*PipelineRun, error) {
 	// Based on Aliyun DevOps API pattern, pipeline run details might follow similar structure
 	// This needs to be updated with the correct API endpoint for getting pipeline run details
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/runs/%s", organizationId, pipelineIdStr, runIdStr)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/runs/%s", pipelineIdStr, runIdStr))
 
 	response, err := c.makeTokenRequest("GET", path, nil)
 	if err != nil {
@@ -2915,7 +2966,7 @@ func (c *Client) ListPipelineJobHistorys(organizationId, pipelineId, category, i
 		return nil, fmt.Errorf("ListPipelineJobHistorys only supports token-based authentication")
 	}
 
-	if organizationId == "" {
+	if c.requiresOrganizationID() && organizationId == "" {
 		return nil, fmt.Errorf("organizationId is required")
 	}
 	if pipelineId == "" {
@@ -2935,11 +2986,11 @@ func (c *Client) ListPipelineJobHistorys(organizationId, pipelineId, category, i
 	}
 
 	// Construct the API path according to documentation
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/getComponentsWithoutButtons?pipelineId=%s&category=%s&identifier=%s&perPage=%d&page=%d",
-		organizationId, pipelineId, category, identifier, perPage, page)
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/getComponentsWithoutButtons?pipelineId=%s&category=%s&identifier=%s&perPage=%d&page=%d",
+		pipelineId, category, identifier, perPage, page))
 
 	// Make the request
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -3028,13 +3079,13 @@ func (c *Client) GetVMDeployOrder(organizationId, pipelineId, deployOrderId stri
 		return nil, fmt.Errorf("GetVMDeployOrder only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineId == "" || deployOrderId == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineId == "" || deployOrderId == "" {
 		return nil, fmt.Errorf("organizationId, pipelineId, and deployOrderId are required")
 	}
 
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/deploy/{deployOrderId}
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/deploy/%s", organizationId, pipelineId, deployOrderId)
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/deploy/{deployOrderId}, region /oapi/v1/flow/pipelines/{pipelineId}/deploy/{deployOrderId}
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/deploy/%s", pipelineId, deployOrderId))
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -3149,13 +3200,13 @@ func (c *Client) GetVMDeployMachineLog(organizationId, pipelineId, deployOrderId
 		return nil, fmt.Errorf("GetVMDeployMachineLog only supports token-based authentication")
 	}
 
-	if organizationId == "" || pipelineId == "" || deployOrderId == "" || machineSn == "" {
+	if (c.requiresOrganizationID() && organizationId == "") || pipelineId == "" || deployOrderId == "" || machineSn == "" {
 		return nil, fmt.Errorf("organizationId, pipelineId, deployOrderId, and machineSn are required")
 	}
 
-	// API endpoint: GET https://{domain}/oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/deploy/{deployOrderId}/machine/{machineSn}/log
-	path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines/%s/deploy/%s/machine/%s/log", organizationId, pipelineId, deployOrderId, machineSn)
-	url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+	// API endpoint: GET central /oapi/v1/flow/organizations/{organizationId}/pipelines/{pipelineId}/deploy/{deployOrderId}/machine/{machineSn}/log, region /oapi/v1/flow/pipelines/{pipelineId}/deploy/{deployOrderId}/machine/{machineSn}/log
+	path := c.flowPath(organizationId, fmt.Sprintf("/pipelines/%s/deploy/%s/machine/%s/log", pipelineId, deployOrderId, machineSn))
+	url := fmt.Sprintf("%s%s", c.baseURL(), path)
 	if limit > 0 {
 		url = fmt.Sprintf("%s?offset=%d&limit=%d", url, offset, limit)
 	}
@@ -3264,10 +3315,10 @@ func (c *Client) listPipelinesWithTokenAndCallback(organizationId string, status
 			queryParams += fmt.Sprintf("&statusList=%s", statusParam)
 		}
 
-		path := fmt.Sprintf("/oapi/v1/flow/organizations/%s/pipelines?%s", organizationId, queryParams)
+		path := c.flowPath(organizationId, fmt.Sprintf("/pipelines?%s", queryParams))
 
 		// Make the request and get raw response
-		url := fmt.Sprintf("https://%s%s", c.endpoint, path)
+		url := fmt.Sprintf("%s%s", c.baseURL(), path)
 		req, err := http.NewRequest("GET", url, nil)
 		if err != nil {
 			return fmt.Errorf("failed to create request: %w", err)
@@ -3364,6 +3415,9 @@ func (c *Client) listPipelinesWithTokenAndCallback(organizationId string, status
 			}
 			if creator == "" {
 				creator = getStringField(pipelineMap, "creatorAccountId")
+			}
+			if creator == "" {
+				creator = getStringField(pipelineMap, "createAccountId")
 			}
 			if creatorName == "" {
 				creatorName = creator // Fallback to ID if name not available

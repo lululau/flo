@@ -16,6 +16,9 @@ var RunTUIFunc = func(cfg *config.Config) error {
 	var err error
 	if cfg.UsePersonalAccessToken() {
 		client, err = api.NewClientWithToken(cfg.GetEndpoint(), cfg.PersonalAccessToken)
+		if err == nil {
+			client.SetRegionEdition(cfg.IsRegionEdition())
+		}
 	} else {
 		client, err = api.NewClient(cfg.AccessKeyID, cfg.AccessKeySecret, cfg.GetRegionID())
 	}

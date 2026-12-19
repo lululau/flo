@@ -21,7 +21,11 @@ import (
 // newClient creates an API client from the given config.
 func newClient(cfg *config.Config) (*api.Client, error) {
 	if cfg.UsePersonalAccessToken() {
-		return api.NewClientWithToken(cfg.GetEndpoint(), cfg.PersonalAccessToken)
+		client, err := api.NewClientWithToken(cfg.GetEndpoint(), cfg.PersonalAccessToken)
+		if err == nil {
+			client.SetRegionEdition(cfg.IsRegionEdition())
+		}
+		return client, err
 	}
 	return api.NewClient(cfg.AccessKeyID, cfg.AccessKeySecret, cfg.GetRegionID())
 }

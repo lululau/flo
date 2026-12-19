@@ -1,7 +1,7 @@
 # Aliyun DevOps Pipelines TUI 配置文件示例
 # 请将此文件复制到 ~/.flo/config.yml 并填入正确的值
 
-# 企业 ID（组织 ID）- 必填
+# 企业 ID（组织 ID）- 中心版必填，地域版（PAT 模式）可省略
 # 可在阿里云云效控制台中找到
 organization_id: "your_organization_id_here"
 
@@ -12,9 +12,13 @@ organization_id: "your_organization_id_here"
 # 个人访问令牌 - 推荐使用
 personal_access_token: "your_personal_access_token_here"
 
-# 云效服务接入点 - 可选，默认为 openapi-rdc.aliyuncs.com
+# 云效服务接入点 - 可选，默认为 openapi-rdc.aliyuncs.com（中心版）
+# 地域版请填写实例专属域名，例如：<instance>-<region>.devops.aliyuncs.com
 # 参考：https://help.aliyun.com/zh/yunxiao/developer-reference/service-access-point-domain
 endpoint: "openapi-rdc.aliyuncs.com"
+
+# 云效版本 - 可选：auto（默认，根据 endpoint 自动识别）/ central（中心版）/ region（地域版）
+# edition: "auto"
 
 # ===== 备用认证方式：AccessKey =====
 # 如果没有个人访问令牌，可以使用AccessKey认证

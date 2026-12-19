@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -12,6 +13,8 @@ import (
 type Config struct {
 	// 云效服务接入点域名
 	Endpoint string `yaml:"endpoint"`
+	// 云效版本: auto (默认，根据 endpoint 自动识别), central (中心版), region (地域版)
+	Edition string `yaml:"edition,omitempty"`
 	// 个人访问令牌 (推荐的认证方式)
 	PersonalAccessToken string `yaml:"personal_access_token"`
 	// 企业 ID（组织 ID）
@@ -115,10 +118,41 @@ func SaveConfig(config *Config) error {
 	return nil
 }
 
+// isRegionEndpoint reports whether the given endpoint refers to a Yunxiao region-edition domain.
+func isRegionEndpoint(endpoint string) bool {
+	ep := strings.ToLower(strings.TrimSpace(endpoint))
+	ep = strings.TrimPrefix(ep, "https://")
+	ep = strings.TrimPrefix(ep, "http://")
+	if idx := strings.IndexAny(ep, "/:"); idx != -1 {
+		ep = ep[:idx]
+	}
+	if ep == "" || ep == "openapi-rdc.aliyuncs.com" || ep == "devops.aliyun.com" {
+		return false
+	}
+	if strings.HasPrefix(ep, "devops.") && strings.HasSuffix(ep, ".aliyuncs.com") {
+		return false
+	}
+	return true
+}
+
+// IsRegionEdition reports whether the client should use Yunxiao region-edition API paths.
+func (c *Config) IsRegionEdition() bool {
+	switch strings.ToLower(strings.TrimSpace(c.Edition)) {
+	case "region":
+		return true
+	case "central":
+		return false
+	default:
+		return isRegionEndpoint(c.GetEndpoint())
+	}
+}
+
 // Validate validates the configuration
 func (c *Config) Validate() error {
-	if c.OrganizationID == "" {
-		return fmt.Errorf("organization_id is required in configuration")
+	switch strings.ToLower(strings.TrimSpace(c.Edition)) {
+	case "", "auto", "central", "region":
+	default:
+		return fmt.Errorf("invalid edition %q in configuration (must be auto, central, or region)", c.Edition)
 	}
 
 	// 检查认证方式：优先使用个人访问令牌，其次使用AccessKey
@@ -127,6 +161,11 @@ func (c *Config) Validate() error {
 
 	if !hasPersonalToken && !hasAccessKey {
 		return fmt.Errorf("either personal_access_token or both access_key_id and access_key_secret are required")
+	}
+
+	// 地域版 PAT 模式不需要 organization_id；中心版和 AccessKey 模式必填
+	if c.OrganizationID == "" && !(c.UsePersonalAccessToken() && c.IsRegionEdition()) {
+		return fmt.Errorf("organization_id is required in configuration")
 	}
 
 	return nil
